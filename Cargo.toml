@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+agntcy-dir = "1.9.2"
 ai-catalog = "0.4.0"
 ai-catalog-discover = "0.4.0"
 ai-catalog-trust = "0.4.0"
