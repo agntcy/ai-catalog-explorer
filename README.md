@@ -20,6 +20,7 @@ cargo run --release        # http://127.0.0.1:8080
 | --- | --- | --- |
 | `BIND` | `127.0.0.1:8080` | Address to listen on. |
 | `INDEX_FILE` | `index.json` | Where the index is stored, relative to the current directory. |
+| `DIRCTL_PATH` | `dirctl` on `PATH` | `dirctl` executable for handling backend operations. |
 
 The index starts from the domains in [`data/seeds.txt`](data/seeds.txt), which are compiled into the binary, plus every catalog added through the page. Delete `index.json` to start again from the seeds.
 

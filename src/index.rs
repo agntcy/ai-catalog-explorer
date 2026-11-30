@@ -4,7 +4,7 @@
 //! The catalogs the explorer knows about, kept in memory and saved to a JSON file.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,9 @@ pub struct Record {
     pub items: Vec<Item>,
     /// Seconds since the Unix epoch.
     pub checked: u64,
+    /// CID of the OASF record in Directory that stores this catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
 }
 
 impl Record {
@@ -51,6 +54,7 @@ impl Record {
             host: None,
             items: Vec::new(),
             checked: now(),
+            cid: None,
         }
     }
 
@@ -151,6 +155,32 @@ impl Index {
             .map(|r| (r.checked, r.status == "ok"))
     }
 
+    pub fn cid(&self, input: &str) -> Option<String> {
+        self.lock()
+            .iter()
+            .find(|r| r.input.eq_ignore_ascii_case(input))
+            .and_then(|r| r.cid.clone())
+    }
+
+    /// Where the fetched catalog document for `input` is stored.
+    ///
+    /// `None` when the index itself is not stored in a file.
+    pub fn catalog_file(&self, input: &str) -> Option<PathBuf> {
+        if self.path.as_os_str().is_empty() {
+            return None;
+        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Some(
+            parent
+                .join("catalogs")
+                .join(format!("{}.json", catalog_name(input))),
+        )
+    }
+
     pub fn contains(&self, record: &Record) -> bool {
         self.lock().iter().any(|r| r.is(record))
     }
@@ -223,6 +253,26 @@ impl Index {
             stats: stats(&records),
             records: hits,
         }
+    }
+}
+
+/// A file name for `input` that cannot escape the catalogs directory.
+fn catalog_name(input: &str) -> String {
+    let mut name = String::new();
+    for c in input.trim().chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+            name.push(c);
+        } else {
+            name.push('_');
+        }
+    }
+    let name = name.trim_matches('_');
+    if name.is_empty() {
+        "catalog".into()
+    } else if name.len() > 120 {
+        name[..120].to_string()
+    } else {
+        name.to_string()
     }
 }
 
@@ -326,6 +376,32 @@ mod tests {
         });
         assert_eq!(by_entry.records.len(), 1);
         assert_eq!(by_entry.records[0].record.items.len(), 1);
+    }
+
+    #[test]
+    fn an_index_file_without_cids_still_loads() {
+        let records: Vec<Record> = serde_json::from_str(
+            r#"[{"input":"a.example","catalog_url":null,"method":null,"status":"ok","reason":null,"level":"minimal","valid":true,"host":null,"items":[],"checked":1}]"#,
+        )
+        .unwrap();
+
+        assert_eq!(records[0].cid, None);
+    }
+
+    #[test]
+    fn the_catalog_file_stays_next_to_the_index() {
+        let path = std::env::temp_dir().join(format!("ace-index-{}", std::process::id()));
+        let index = Index::load(&path);
+
+        assert_eq!(
+            index.catalog_file("HTTPS://Example.com/a").unwrap(),
+            path.parent()
+                .unwrap()
+                .join("catalogs")
+                .join("HTTPS___Example.com_a.json")
+        );
+        assert!(Index::load("").catalog_file("a.example").is_none());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
