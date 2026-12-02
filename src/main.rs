@@ -284,8 +284,9 @@ async fn discover(
 }
 
 /// The catalog document comes from Directory. When Directory does not answer,
-/// it is requested from its URL. With Directory off, that request is a normal
-/// lookup and does not mention Directory.
+/// or it has no record for the stored CID, the catalog is requested from its
+/// URL. With Directory off, that request is a normal lookup and does not
+/// mention Directory.
 async fn from_directory(app: Arc<App>, input: String, stored: index::StoredCatalog) -> Report {
     let pulled = match &app.directory {
         Some(client) => directory::pull_catalog(client, &stored.cid).await,
@@ -306,29 +307,47 @@ async fn from_directory(app: Arc<App>, input: String, stored: index::StoredCatal
             ..empty(input, Vec::new())
         },
         Err(directory::PullFailure::Unavailable) => {
-            let target = http_input(stored.catalog_url.as_deref(), &input);
-            let configured = app.directory_configured;
-            if configured {
-                eprintln!(
-                    "warning: Directory is not available, requesting {}",
-                    directory::one_line(&target)
-                );
-            }
-            let app = Arc::clone(&app);
-            let target_for_fetch = target.clone();
-            let report =
-                tokio::task::spawn_blocking(move || run(&app.fetcher, &target_for_fetch).0)
-                    .await
-                    .unwrap_or_else(|_| Report {
-                        outcome: "discovery failed".into(),
-                        ..empty(target, Vec::new())
-                    });
-            if configured {
-                note_fallback(report)
-            } else {
-                report
-            }
+            http_fallback(app, input, stored, "Directory is not available").await
         }
+        Err(directory::PullFailure::Missing) => {
+            http_fallback(
+                app,
+                input,
+                stored,
+                "Directory has no record for this catalog",
+            )
+            .await
+        }
+    }
+}
+
+/// Requests the catalog from its URL after Directory could not supply it.
+async fn http_fallback(
+    app: Arc<App>,
+    input: String,
+    stored: index::StoredCatalog,
+    reason: &str,
+) -> Report {
+    let target = http_input(stored.catalog_url.as_deref(), &input);
+    let configured = app.directory_configured;
+    if configured {
+        eprintln!(
+            "warning: {reason}, requesting {}",
+            directory::one_line(&target)
+        );
+    }
+    let app = Arc::clone(&app);
+    let target_for_fetch = target.clone();
+    let report = tokio::task::spawn_blocking(move || run(&app.fetcher, &target_for_fetch).0)
+        .await
+        .unwrap_or_else(|_| Report {
+            outcome: "discovery failed".into(),
+            ..empty(target, Vec::new())
+        });
+    if configured {
+        note_fallback(report, reason)
+    } else {
+        report
     }
 }
 
@@ -355,13 +374,13 @@ fn http_input(catalog_url: Option<&str>, input: &str) -> String {
     catalog_base(catalog_url).unwrap_or_else(|| input.to_string())
 }
 
-fn note_fallback(mut report: Report) -> Report {
+fn note_fallback(mut report: Report, reason: &str) -> Report {
     report.hints.insert(
         0,
-        "Directory is not available, so the catalog was requested from its URL.".into(),
+        format!("{reason}, so the catalog was requested from its URL."),
     );
     if !report.outcome.is_empty() {
-        report.outcome = format!("Directory is not available. {}", report.outcome);
+        report.outcome = format!("{reason}. {}", report.outcome);
     }
     report
 }
@@ -1041,12 +1060,29 @@ mod tests {
             http_input(Some("http://example.com/a"), "example.com"),
             "example.com"
         );
-        let report = note_fallback(Report {
-            outcome: "No AI Catalog found for example.com.".into(),
-            ..empty("example.com".into(), Vec::new())
-        });
+        let report = note_fallback(
+            Report {
+                outcome: "No AI Catalog found for example.com.".into(),
+                ..empty("example.com".into(), Vec::new())
+            },
+            "Directory is not available",
+        );
         assert!(report.outcome.starts_with("Directory is not available."));
         assert!(report.hints[0].contains("requested from its URL"));
+
+        let missing = note_fallback(
+            Report {
+                outcome: "Found the catalog.".into(),
+                ..empty("example.com".into(), Vec::new())
+            },
+            "Directory has no record for this catalog",
+        );
+        assert!(
+            missing
+                .outcome
+                .starts_with("Directory has no record for this catalog.")
+        );
+        assert!(missing.hints[0].contains("requested from its URL"));
     }
 
     #[test]
