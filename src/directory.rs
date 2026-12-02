@@ -1,0 +1,260 @@
+// Copyright AGNTCY Contributors (https://github.com/agntcy)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads an imported AI Catalog from Directory.
+//!
+//! `dirctl import` stores the catalog document on the OASF record, in the
+//! `integration/ai_catalog` module. Discover uses that document when the index
+//! record has a CID. When Directory does not answer, the catalog is requested
+//! from its URL instead.
+
+use std::time::Duration;
+
+use agntcy_dir::Client;
+use agntcy_dir::models::core_v1::{Record, RecordRef};
+
+/// Same ceiling as an HTTP catalog body.
+const MAX_CATALOG_BYTES: usize = 10 * 1024 * 1024;
+const PULL_TIMEOUT: Duration = Duration::from_secs(10);
+const MODULE: &str = "integration/ai_catalog";
+
+/// Whether `DIRECTORY_CLIENT_SERVER_ADDRESS` names a server, and the client for it.
+///
+/// The SDK otherwise connects to `127.0.0.1:8888`. An unset or blank variable
+/// leaves Directory off: the flag is false and there is no client. A set address
+/// that cannot be used is logged, and the flag stays true so a later lookup can
+/// say Directory did not answer.
+pub async fn client_from_env() -> (bool, Option<Client>) {
+    if !server_address_is_set(
+        std::env::var("DIRECTORY_CLIENT_SERVER_ADDRESS")
+            .ok()
+            .as_deref(),
+    ) {
+        return (false, None);
+    }
+    match Client::from_env().await {
+        Ok(client) => (true, Some(client)),
+        Err(error) => {
+            eprintln!(
+                "warning: Directory client is not available: {}",
+                one_line(&error.to_string())
+            );
+            (true, None)
+        }
+    }
+}
+
+/// `DIRECTORY_CLIENT_SERVER_ADDRESS` opts in. Blank is the same as unset.
+fn server_address_is_set(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Why a catalog document was not returned.
+pub enum PullFailure {
+    /// Directory did not answer. The catalog can be requested from its URL.
+    Unavailable,
+    /// Directory answered, and the catalog was not returned.
+    Rejected(String),
+}
+
+/// Pulls the catalog document stored for `cid`.
+///
+/// `cid` must be the short token this process stored. The Directory address
+/// comes from the client configuration, not from the request.
+pub async fn pull_catalog(client: &Client, cid: &str) -> Result<Vec<u8>, PullFailure> {
+    if !is_cid(cid) {
+        return Err(PullFailure::Rejected(
+            "the stored Directory identifier is not a CID".into(),
+        ));
+    }
+    let pulled = match tokio::time::timeout(
+        PULL_TIMEOUT,
+        client.pull(vec![RecordRef {
+            cid: cid.to_string(),
+        }]),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("warning: Directory did not answer in time");
+            return Err(PullFailure::Unavailable);
+        }
+    };
+    let records = pulled.map_err(classify)?;
+    let record = match records.as_slice() {
+        [record] => record,
+        [] => {
+            return Err(PullFailure::Rejected(
+                "Directory has no record for this catalog.".into(),
+            ));
+        }
+        _ => {
+            return Err(PullFailure::Rejected(
+                "Directory returned more than one record.".into(),
+            ));
+        }
+    };
+    catalog_bytes(record).map_err(PullFailure::Rejected)
+}
+
+/// A connection or authentication failure means Directory is not available.
+/// A record that is missing is an answer, so the caller does not replace it.
+fn classify(error: agntcy_dir::Error) -> PullFailure {
+    let detail = one_line(&error.to_string());
+    eprintln!("warning: Directory pull failed: {detail}");
+    if is_unavailable(&error) {
+        PullFailure::Unavailable
+    } else if detail.to_ascii_lowercase().contains("not found") {
+        PullFailure::Rejected("Directory has no record for this catalog.".into())
+    } else {
+        PullFailure::Rejected("Could not read this catalog from Directory.".into())
+    }
+}
+
+fn is_unavailable(error: &agntcy_dir::Error) -> bool {
+    match error {
+        agntcy_dir::Error::Transport(_)
+        | agntcy_dir::Error::Auth(_)
+        | agntcy_dir::Error::Config(_) => true,
+        agntcy_dir::Error::Rpc { source, .. } => {
+            let text = source.to_string().to_ascii_lowercase();
+            text.contains("unavailable")
+                || text.contains("deadline exceeded")
+                || text.contains("timed out")
+                || text.contains("connect")
+        }
+        _ => false,
+    }
+}
+
+/// The AI Catalog document embedded in an imported record.
+fn catalog_bytes(record: &Record) -> Result<Vec<u8>, String> {
+    let value = serde_json::to_value(record).map_err(|error| {
+        eprintln!(
+            "warning: Directory record could not be read: {}",
+            one_line(&error.to_string())
+        );
+        "The Directory record could not be read.".to_string()
+    })?;
+    let modules = value
+        .pointer("/data/modules")
+        .and_then(|modules| modules.as_array())
+        .ok_or("The Directory record has no modules.")?;
+    let document = modules
+        .iter()
+        .find(|module| module.get("name").and_then(|name| name.as_str()) == Some(MODULE))
+        .and_then(|module| module.pointer("/artifact/json"))
+        .filter(|document| document.is_object())
+        .ok_or("The Directory record has no AI Catalog document.")?;
+    let bytes = serde_json::to_vec(document).map_err(|error| {
+        eprintln!(
+            "warning: Directory catalog could not be encoded: {}",
+            one_line(&error.to_string())
+        );
+        "The Directory record could not be read.".to_string()
+    })?;
+    if bytes.len() > MAX_CATALOG_BYTES {
+        return Err("The catalog document is too large.".into());
+    }
+    Ok(bytes)
+}
+
+/// A Directory CID is one short ASCII token. Anything else is not requested.
+fn is_cid(value: &str) -> bool {
+    (1..=128).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// One log line, with control characters turned into spaces.
+pub fn one_line(text: &str) -> String {
+    let mut flat = String::new();
+    for c in text.chars().take(400) {
+        if c.is_control() {
+            if !flat.ends_with(' ') {
+                flat.push(' ');
+            }
+        } else {
+            flat.push(c);
+        }
+    }
+    flat
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn record(data: serde_json::Value) -> Record {
+        serde_json::from_value(json!({ "data": data })).expect("record")
+    }
+
+    #[test]
+    fn the_catalog_document_comes_from_the_ai_catalog_module() {
+        let record = record(json!({
+            "name": "Example",
+            "modules": [{
+                "name": "integration/ai_catalog",
+                "artifact": {
+                    "media_type": "application/ai-catalog+json",
+                    "json": {
+                        "specVersion": "1.0",
+                        "host": {"displayName": "Example"},
+                        "entries": []
+                    }
+                }
+            }]
+        }));
+
+        let bytes = catalog_bytes(&record).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(document["specVersion"], "1.0");
+        assert_eq!(document["host"]["displayName"], "Example");
+        assert!(document["entries"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_record_without_the_module_is_refused() {
+        let record = record(json!({
+            "modules": [{ "name": "runtime/a2a", "artifact": { "json": { "name": "x" } } }]
+        }));
+
+        let error = catalog_bytes(&record).unwrap_err();
+        assert!(error.contains("no AI Catalog"), "{error}");
+    }
+
+    #[test]
+    fn the_directory_address_must_be_set() {
+        assert!(!server_address_is_set(None));
+        assert!(!server_address_is_set(Some("")));
+        assert!(!server_address_is_set(Some("  ")));
+        assert!(server_address_is_set(Some("dir.example.com:443")));
+    }
+
+    #[test]
+    fn a_connection_failure_means_directory_is_unavailable() {
+        assert!(is_unavailable(&agntcy_dir::Error::Auth("no token".into())));
+        assert!(is_unavailable(&agntcy_dir::Error::Config(
+            "bad address".into()
+        )));
+    }
+
+    #[test]
+    fn a_missing_record_is_an_answer() {
+        let failure = classify(agntcy_dir::Error::InvalidArgument(
+            "record not found".into(),
+        ));
+        match failure {
+            PullFailure::Rejected(message) => assert!(message.contains("no record"), "{message}"),
+            PullFailure::Unavailable => panic!("a missing record should not fall back"),
+        }
+    }
+
+    #[test]
+    fn a_cid_is_one_short_token() {
+        assert!(is_cid("bafyexample"));
+        assert!(!is_cid(""));
+        assert!(!is_cid("not a cid"));
+        assert!(!is_cid(&"a".repeat(129)));
+    }
+}

@@ -116,6 +116,12 @@ pub struct Index {
     records: Mutex<Vec<Record>>,
 }
 
+/// A catalog whose document lives in Directory.
+pub struct StoredCatalog {
+    pub cid: String,
+    pub catalog_url: Option<String>,
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -160,6 +166,25 @@ impl Index {
             .iter()
             .find(|r| r.input.eq_ignore_ascii_case(input))
             .and_then(|r| r.cid.clone())
+    }
+
+    /// The Directory CID for a discover query, matched on the input or the catalog address.
+    ///
+    /// `None` when this catalog was not imported. `url` is the address the catalog
+    /// was served from, when that address is still known.
+    pub fn stored(&self, query: &str) -> Option<StoredCatalog> {
+        let query = query.trim();
+        self.lock().iter().find_map(|r| {
+            let cid = r.cid.clone()?;
+            let matches = r.input.eq_ignore_ascii_case(query)
+                || r.catalog_url
+                    .as_deref()
+                    .is_some_and(|url| url.eq_ignore_ascii_case(query));
+            matches.then_some(StoredCatalog {
+                cid,
+                catalog_url: r.catalog_url.clone(),
+            })
+        })
     }
 
     /// Where the fetched catalog document for `input` is stored.
@@ -402,6 +427,31 @@ mod tests {
         );
         assert!(Index::load("").catalog_file("a.example").is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_stored_cid_is_found_by_the_domain_or_the_catalog_address() {
+        let index = Index::load("");
+        let mut record = Record::new("Example.com");
+        record.catalog_url = Some("https://example.com/.well-known/ai-catalog.json".into());
+        record.cid = Some("bafyexample".into());
+        index.upsert(record);
+
+        let by_input = index.stored("example.com").unwrap();
+        assert_eq!(by_input.cid, "bafyexample");
+        assert_eq!(
+            by_input.catalog_url.as_deref(),
+            Some("https://example.com/.well-known/ai-catalog.json")
+        );
+        assert!(
+            index
+                .stored("https://example.com/.well-known/ai-catalog.json")
+                .is_some()
+        );
+        assert!(index.stored("other.example").is_none());
+
+        index.upsert(Record::new("plain.example"));
+        assert!(index.stored("plain.example").is_none());
     }
 
     #[test]
