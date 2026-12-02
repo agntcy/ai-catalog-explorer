@@ -5,8 +5,8 @@
 //!
 //! `dirctl import` stores the catalog document on the OASF record, in the
 //! `integration/ai_catalog` module. Discover uses that document when the index
-//! record has a CID. When Directory does not answer, the catalog is requested
-//! from its URL instead.
+//! record has a CID. When Directory does not answer, or it has no record for
+//! that CID, the catalog is requested from its URL instead.
 
 use std::time::Duration;
 
@@ -53,7 +53,10 @@ fn server_address_is_set(value: Option<&str>) -> bool {
 pub enum PullFailure {
     /// Directory did not answer. The catalog can be requested from its URL.
     Unavailable,
-    /// Directory answered, and the catalog was not returned.
+    /// Directory answered that it has no record for this CID. The catalog can
+    /// be requested from its URL.
+    Missing,
+    /// Directory answered, and the catalog was not returned for another reason.
     Rejected(String),
 }
 
@@ -82,34 +85,41 @@ pub async fn pull_catalog(client: &Client, cid: &str) -> Result<Vec<u8>, PullFai
         }
     };
     let records = pulled.map_err(classify)?;
-    let record = match records.as_slice() {
-        [record] => record,
-        [] => {
-            return Err(PullFailure::Rejected(
-                "Directory has no record for this catalog.".into(),
-            ));
-        }
-        _ => {
-            return Err(PullFailure::Rejected(
-                "Directory returned more than one record.".into(),
-            ));
-        }
-    };
+    let record = pulled_record(&records)?;
     catalog_bytes(record).map_err(PullFailure::Rejected)
 }
 
+/// One pulled record. None means the CID is not in Directory.
+fn pulled_record(records: &[Record]) -> Result<&Record, PullFailure> {
+    match records {
+        [record] => Ok(record),
+        [] => Err(PullFailure::Missing),
+        _ => Err(PullFailure::Rejected(
+            "Directory returned more than one record.".into(),
+        )),
+    }
+}
+
 /// A connection or authentication failure means Directory is not available.
-/// A record that is missing is an answer, so the caller does not replace it.
+/// A missing record is also a reason to request the catalog from its URL.
+/// Any other answer is kept, so a record that cannot be read is not replaced.
 fn classify(error: agntcy_dir::Error) -> PullFailure {
     let detail = one_line(&error.to_string());
     eprintln!("warning: Directory pull failed: {detail}");
     if is_unavailable(&error) {
         PullFailure::Unavailable
-    } else if detail.to_ascii_lowercase().contains("not found") {
-        PullFailure::Rejected("Directory has no record for this catalog.".into())
+    } else if is_missing(&error) {
+        PullFailure::Missing
     } else {
         PullFailure::Rejected("Could not read this catalog from Directory.".into())
     }
+}
+
+/// Directory said this CID is not stored. The gRPC status text is
+/// "Some requested entity was not found", and the server message says
+/// "not found" as well.
+fn is_missing(error: &agntcy_dir::Error) -> bool {
+    error.to_string().to_ascii_lowercase().contains("not found")
 }
 
 fn is_unavailable(error: &agntcy_dir::Error) -> bool {
@@ -240,13 +250,24 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_record_is_an_answer() {
+    fn a_missing_record_can_fall_back() {
         let failure = classify(agntcy_dir::Error::InvalidArgument(
             "record not found".into(),
         ));
+        assert!(matches!(failure, PullFailure::Missing));
+        assert!(matches!(pulled_record(&[]), Err(PullFailure::Missing)));
+    }
+
+    #[test]
+    fn another_pull_error_is_kept() {
+        let failure = classify(agntcy_dir::Error::InvalidArgument("bad record".into()));
         match failure {
-            PullFailure::Rejected(message) => assert!(message.contains("no record"), "{message}"),
-            PullFailure::Unavailable => panic!("a missing record should not fall back"),
+            PullFailure::Rejected(message) => {
+                assert!(message.contains("Could not read"), "{message}")
+            }
+            PullFailure::Unavailable | PullFailure::Missing => {
+                panic!("only a missing record should fall back")
+            }
         }
     }
 
