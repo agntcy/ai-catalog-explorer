@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod fetch;
+mod import;
 mod index;
 mod inspect;
 
@@ -260,7 +261,7 @@ async fn discover(
     let input = params.domain;
     let report = {
         let app = Arc::clone(&app);
-        tokio::task::spawn_blocking(move || run(&app.fetcher, &input)).await
+        tokio::task::spawn_blocking(move || run(&app.fetcher, &input).0).await
     };
     drop(permit);
     report
@@ -298,7 +299,7 @@ async fn submit_catalog(
     let outcome = {
         let app = Arc::clone(&app);
         tokio::task::spawn_blocking(move || {
-            let report = run(&app.fetcher, &input);
+            let (report, _) = run(&app.fetcher, &input);
             let record = record_from(&report, &input);
             if !report.found {
                 return Ok(Submitted {
@@ -324,7 +325,16 @@ async fn submit_catalog(
 }
 
 /// Checks the seed list and everything submitted, again once a record is a day old.
+///
+/// A seed whose catalog was fetched is imported with `dirctl`, one catalog per
+/// run, when that executable is available. The file is removed after the
+/// import. The CID from that import is stored on the index record. An import
+/// that returns no CID is logged and skipped.
 fn crawl(app: &App) {
+    let dirctl = import::locate();
+    if let Err(warning) = &dirctl {
+        eprintln!("{warning}");
+    }
     loop {
         let mut inputs: Vec<String> = SEEDS
             .lines()
@@ -338,21 +348,54 @@ fn crawl(app: &App) {
             }
         }
         for input in inputs {
-            let fresh = app.index.checked(&input).is_some_and(|(at, found)| {
-                let limit = if found { REFRESH_AFTER } else { RETRY_AFTER };
-                index::now().saturating_sub(at) < limit
-            });
-            if !fresh {
-                let mut report = run(&app.fetcher, &input);
+            let seed = is_seed(&input);
+            // A seed with no CID has not been imported yet. Check it again even
+            // when its summary is still inside the refresh window.
+            let imported = !seed || app.index.cid(&input).is_some();
+            if due_for_check(imported, app.index.checked(&input), index::now()) {
+                let (mut report, mut document) = run(&app.fetcher, &input);
                 if !report.found {
                     std::thread::sleep(std::time::Duration::from_secs(2));
-                    report = run(&app.fetcher, &input);
+                    (report, document) = run(&app.fetcher, &input);
                 }
-                app.index.upsert(record_from(&report, &input));
+                let mut record = record_from(&report, &input);
+                if seed {
+                    record.cid = app.index.cid(&input);
+                    if let (Ok(bin), Some(bytes)) = (&dirctl, document) {
+                        match import::import_document(bin, app.index.catalog_file(&input), &bytes) {
+                            Ok(cid) => record.cid = Some(cid),
+                            Err(error) => eprintln!("warning: skipping import of {input}: {error}"),
+                        }
+                    }
+                }
+                app.index.upsert(record);
             }
         }
         std::thread::sleep(CRAWL_PAUSE);
     }
+}
+
+/// Whether this input should be fetched and, for a seed, imported.
+///
+/// `imported` is true when the input is not a seed, or when its Directory CID
+/// is already stored. A recent check does not skip a seed that still has no CID.
+fn due_for_check(imported: bool, checked: Option<(u64, bool)>, now: u64) -> bool {
+    if !imported {
+        return true;
+    }
+    let Some((at, found)) = checked else {
+        return true;
+    };
+    let limit = if found { REFRESH_AFTER } else { RETRY_AFTER };
+    now.saturating_sub(at) >= limit
+}
+
+fn is_seed(input: &str) -> bool {
+    SEEDS
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .any(|line| line.eq_ignore_ascii_case(input.trim()))
 }
 
 /// The media type without parameters, so `text/markdown; profile=…` counts as `text/markdown`.
@@ -470,7 +513,7 @@ async fn inspect_entry(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "inspection failed"))
 }
 
-fn run(fetcher: &dyn Fetcher, input: &str) -> Report {
+fn run(fetcher: &dyn Fetcher, input: &str) -> (Report, Option<Vec<u8>>) {
     let tracing = Tracing::new(fetcher);
     let result = discover_with(&tracing, input);
     let mut trace = tracing.into_hops();
@@ -480,7 +523,8 @@ fn run(fetcher: &dyn Fetcher, input: &str) -> Report {
             if let Some(last) = trace.last_mut() {
                 last.note = Some(format!("catalog found ({})", found.method));
             }
-            found_report(input, found, trace, fetcher)
+            let document = found.bytes.clone();
+            (found_report(input, found, trace, fetcher), Some(document))
         }
         Err(Error::NotFound { attempts, .. }) => {
             for hop in &mut trace {
@@ -489,15 +533,21 @@ fn run(fetcher: &dyn Fetcher, input: &str) -> Report {
                     hop.note = Some(format!("{}: {}", attempt.method, attempt.reason));
                 }
             }
-            Report {
-                outcome: format!("No AI Catalog found for {input}."),
-                ..empty(input, trace)
-            }
+            (
+                Report {
+                    outcome: format!("No AI Catalog found for {input}."),
+                    ..empty(input, trace)
+                },
+                None,
+            )
         }
-        Err(error) => Report {
-            outcome: error.to_string(),
-            ..empty(input, trace)
-        },
+        Err(error) => (
+            Report {
+                outcome: error.to_string(),
+                ..empty(input, trace)
+            },
+            None,
+        ),
     }
 }
 
@@ -736,6 +786,19 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_seed_without_a_cid_is_checked_again() {
+        let recent = index::now();
+        assert!(due_for_check(false, Some((recent, true)), recent));
+        assert!(!due_for_check(true, Some((recent, true)), recent));
+        assert!(due_for_check(true, None, recent));
+        assert!(due_for_check(
+            true,
+            Some((recent.saturating_sub(REFRESH_AFTER), true)),
+            recent
+        ));
     }
 
     #[test]
