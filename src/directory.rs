@@ -157,7 +157,12 @@ fn catalog_bytes(record: &Record) -> Result<Vec<u8>, String> {
         .and_then(|module| module.pointer("/artifact/json"))
         .filter(|document| document.is_object())
         .ok_or("The Directory record has no AI Catalog document.")?;
-    let bytes = serde_json::to_vec(document).map_err(|error| {
+    // A protobuf Struct stores every number as a float, so an attestation
+    // `size` of `4741` comes back as `4741.0`. That field is the catalog
+    // model's only integer. Other numbers stay as they were.
+    let mut document = document.clone();
+    write_attestation_sizes_as_integers(&mut document);
+    let bytes = serde_json::to_vec(&document).map_err(|error| {
         eprintln!(
             "warning: Directory catalog could not be encoded: {}",
             one_line(&error.to_string())
@@ -168,6 +173,52 @@ fn catalog_bytes(record: &Record) -> Result<Vec<u8>, String> {
         return Err("The catalog document is too large.".into());
     }
     Ok(bytes)
+}
+
+/// Writes each attestation `size` as an integer when the float is a whole number.
+/// A fractional `size`, and every other number, stays a float.
+fn write_attestation_sizes_as_integers(value: &mut serde_json::Value) {
+    let serde_json::Value::Object(fields) = value else {
+        if let serde_json::Value::Array(items) = value {
+            for item in items {
+                write_attestation_sizes_as_integers(item);
+            }
+        }
+        return;
+    };
+    if let Some(serde_json::Value::Array(attestations)) = fields.get_mut("attestations") {
+        for attestation in attestations {
+            write_one_attestation_size(attestation);
+            write_attestation_sizes_as_integers(attestation);
+        }
+    }
+    for (key, item) in fields.iter_mut() {
+        if key != "attestations" {
+            write_attestation_sizes_as_integers(item);
+        }
+    }
+}
+
+fn write_one_attestation_size(attestation: &mut serde_json::Value) {
+    let Some(fields) = attestation.as_object_mut() else {
+        return;
+    };
+    let Some(serde_json::Value::Number(number)) = fields.get_mut("size") else {
+        return;
+    };
+    if let Some(whole) = whole_u64(number) {
+        *number = whole;
+    }
+}
+
+/// The `u64` a float encodes exactly, when it is a non-negative whole number.
+fn whole_u64(number: &serde_json::Number) -> Option<serde_json::Number> {
+    let float = number.as_f64()?;
+    if !float.is_finite() || float < 0.0 || float.fract() != 0.0 {
+        return None;
+    }
+    let unsigned = float as u64;
+    (unsigned as f64 == float).then(|| unsigned.into())
 }
 
 /// A Directory CID is one short ASCII token. Anything else is not requested.
@@ -221,6 +272,48 @@ mod tests {
         assert_eq!(document["specVersion"], "1.0");
         assert_eq!(document["host"]["displayName"], "Example");
         assert!(document["entries"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_attestation_size_float_becomes_an_integer() {
+        let record = record(json!({
+            "modules": [{
+                "name": "integration/ai_catalog",
+                "artifact": {
+                    "json": {
+                        "specVersion": "1.0",
+                        "host": {"displayName": "Example"},
+                        "entries": [{
+                            "identifier": "urn:example:a",
+                            "type": "application/json",
+                            "url": "https://example.invalid/a",
+                            "size": 10.0,
+                            "trustManifests": [{
+                                "attestations": [{
+                                    "type": "note",
+                                    "uri": "https://example.invalid/note",
+                                    "size": 4741.0,
+                                    "score": 2.0
+                                }]
+                            }]
+                        }]
+                    }
+                }
+            }]
+        }));
+
+        let bytes = catalog_bytes(&record).unwrap();
+        let text = str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("\"size\":4741"), "{text}");
+        assert!(!text.contains("4741.0"), "{text}");
+        assert!(text.contains("\"size\":10.0"), "{text}");
+        assert!(text.contains("\"score\":2.0"), "{text}");
+
+        let catalog = ai_catalog::parse_slice(&bytes).expect("catalog");
+        assert_eq!(
+            catalog.entries[0].trust_manifests[0].attestations[0].size,
+            Some(4741)
+        );
     }
 
     #[test]
