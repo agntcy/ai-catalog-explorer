@@ -1,6 +1,7 @@
 // Copyright AGNTCY Contributors (https://github.com/agntcy)
 // SPDX-License-Identifier: Apache-2.0
 
+mod directory;
 mod fetch;
 mod import;
 mod index;
@@ -49,6 +50,10 @@ struct App {
     fetcher: Guarded,
     slots: Semaphore,
     index: Index,
+    /// Set when `DIRECTORY_CLIENT_SERVER_ADDRESS` names a server.
+    directory_configured: bool,
+    /// `None` when Directory is off, or the client could not be created.
+    directory: Option<agntcy_dir::Client>,
 }
 
 #[derive(Deserialize)]
@@ -154,16 +159,23 @@ impl From<&Diagnostic> for Issue {
 
 /// The blocking client must be created and dropped outside the async runtime.
 fn main() {
-    let app = Arc::new(App {
-        fetcher: Guarded::new().expect("cannot create the HTTP client"),
-        slots: Semaphore::new(MAX_CONCURRENT),
-        index: Index::load(std::env::var("INDEX_FILE").unwrap_or_else(|_| "index.json".into())),
-    });
-    let crawler = Arc::clone(&app);
-    std::thread::spawn(move || crawl(&crawler));
+    let fetcher = Guarded::new().expect("cannot create the HTTP client");
+    let index = Index::load(std::env::var("INDEX_FILE").unwrap_or_else(|_| "index.json".into()));
     tokio::runtime::Runtime::new()
         .expect("cannot start the runtime")
-        .block_on(serve(Arc::clone(&app)));
+        .block_on(async move {
+            let (directory_configured, directory) = directory::client_from_env().await;
+            let app = Arc::new(App {
+                fetcher,
+                slots: Semaphore::new(MAX_CONCURRENT),
+                index,
+                directory_configured,
+                directory,
+            });
+            let crawler = Arc::clone(&app);
+            std::thread::spawn(move || crawl(&crawler));
+            serve(app).await;
+        });
 }
 
 async fn serve(app: Arc<App>) {
@@ -259,14 +271,113 @@ async fn discover(
         )
     })?;
     let input = params.domain;
-    let report = {
+    let report = if let Some(stored) = app.index.stored(&input) {
+        from_directory(Arc::clone(&app), input, stored).await
+    } else {
         let app = Arc::clone(&app);
-        tokio::task::spawn_blocking(move || run(&app.fetcher, &input).0).await
+        tokio::task::spawn_blocking(move || run(&app.fetcher, &input).0)
+            .await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "discovery failed"))?
     };
     drop(permit);
+    Ok(Json(report))
+}
+
+/// The catalog document comes from Directory. When Directory does not answer,
+/// it is requested from its URL. With Directory off, that request is a normal
+/// lookup and does not mention Directory.
+async fn from_directory(app: Arc<App>, input: String, stored: index::StoredCatalog) -> Report {
+    let pulled = match &app.directory {
+        Some(client) => directory::pull_catalog(client, &stored.cid).await,
+        None => Err(directory::PullFailure::Unavailable),
+    };
+    match pulled {
+        Ok(bytes) => {
+            directory_found(
+                Arc::clone(&app),
+                input,
+                stored.catalog_url.as_deref(),
+                bytes,
+            )
+            .await
+        }
+        Err(directory::PullFailure::Rejected(outcome)) => Report {
+            outcome,
+            ..empty(input, Vec::new())
+        },
+        Err(directory::PullFailure::Unavailable) => {
+            let target = http_input(stored.catalog_url.as_deref(), &input);
+            let configured = app.directory_configured;
+            if configured {
+                eprintln!(
+                    "warning: Directory is not available, requesting {}",
+                    directory::one_line(&target)
+                );
+            }
+            let app = Arc::clone(&app);
+            let target_for_fetch = target.clone();
+            let report =
+                tokio::task::spawn_blocking(move || run(&app.fetcher, &target_for_fetch).0)
+                    .await
+                    .unwrap_or_else(|_| Report {
+                        outcome: "discovery failed".into(),
+                        ..empty(target, Vec::new())
+                    });
+            if configured {
+                note_fallback(report)
+            } else {
+                report
+            }
+        }
+    }
+}
+
+async fn directory_found(
+    app: Arc<App>,
+    input: String,
+    catalog_url: Option<&str>,
+    bytes: Vec<u8>,
+) -> Report {
+    let url = catalog_base(catalog_url);
+    let shown = input.clone();
+    tokio::task::spawn_blocking(move || {
+        directory_report(&app.fetcher, &shown, url.as_deref(), &bytes)
+    })
+    .await
+    .unwrap_or_else(|_| Report {
+        outcome: "discovery failed".into(),
+        ..empty(input, Vec::new())
+    })
+}
+
+/// The catalog address when it is a plain https URL, otherwise what was opened.
+fn http_input(catalog_url: Option<&str>, input: &str) -> String {
+    catalog_base(catalog_url).unwrap_or_else(|| input.to_string())
+}
+
+fn note_fallback(mut report: Report) -> Report {
+    report.hints.insert(
+        0,
+        "Directory is not available, so the catalog was requested from its URL.".into(),
+    );
+    if !report.outcome.is_empty() {
+        report.outcome = format!("Directory is not available. {}", report.outcome);
+    }
     report
-        .map(Json)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "discovery failed"))
+}
+
+/// An https address with a host and no credentials, used to resolve relative references.
+fn catalog_base(url: Option<&str>) -> Option<String> {
+    let url = url::Url::parse(url?).ok()?;
+    if url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+    {
+        Some(url.to_string())
+    } else {
+        None
+    }
 }
 
 async fn search_index(
@@ -574,18 +685,93 @@ fn empty(input: String, trace: Vec<Hop>) -> Report {
 }
 
 fn found_report(input: String, found: Discovery, trace: Vec<Hop>, fetcher: &dyn Fetcher) -> Report {
-    let evidence = Evidence::new(fetcher, MAX_EVIDENCE_FETCHES);
-    let options = Options::default().with_base_url(found.url.clone());
     let served = trace
         .iter()
         .rev()
         .find(|hop| hop.final_url.as_ref().unwrap_or(&hop.url) == &found.url)
-        .and_then(|hop| hop.content_type.as_deref());
-    let hints = hints(&found.catalog, &found.url, served);
-    let (raw, raw_truncated) = excerpt(&found.bytes);
-    let verification = verify(&found.bytes, &options, &evidence).ok();
-    let mut entries: Vec<EntryView> = found
-        .catalog
+        .and_then(|hop| hop.content_type.clone());
+    let count = found.catalog.entries.len();
+    let outcome = format!(
+        "Found via {} at {}: {count} {}.",
+        found.method,
+        found.url,
+        if count == 1 { "entry" } else { "entries" }
+    );
+    checked_report(
+        Shown {
+            input,
+            url: Some(found.url),
+            method: found.method.as_str(),
+            content_type: served.as_deref(),
+            outcome,
+            trace,
+        },
+        &found.catalog,
+        &found.bytes,
+        fetcher,
+    )
+}
+
+/// The document pulled from Directory, checked the same way as a fetched one.
+fn directory_report(fetcher: &dyn Fetcher, input: &str, url: Option<&str>, bytes: &[u8]) -> Report {
+    let catalog = match ai_catalog::parse_slice(bytes) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            eprintln!(
+                "warning: Directory catalog did not parse: {}",
+                directory::one_line(&error.to_string())
+            );
+            return Report {
+                outcome: "The Directory record is not an AI Catalog document.".into(),
+                ..empty(input.to_string(), Vec::new())
+            };
+        }
+    };
+    let count = catalog.entries.len();
+    let word = if count == 1 { "entry" } else { "entries" };
+    let outcome = match url {
+        Some(url) => format!("Fetched from Directory at {url}: {count} {word}."),
+        None => format!("Fetched from Directory: {count} {word}."),
+    };
+    checked_report(
+        Shown {
+            input: input.to_string(),
+            url: url.map(str::to_string),
+            method: "directory",
+            content_type: Some("application/ai-catalog+json"),
+            outcome,
+            trace: Vec::new(),
+        },
+        &catalog,
+        bytes,
+        fetcher,
+    )
+}
+
+struct Shown<'a> {
+    input: String,
+    url: Option<String>,
+    method: &'static str,
+    content_type: Option<&'a str>,
+    outcome: String,
+    trace: Vec<Hop>,
+}
+
+fn checked_report(
+    shown: Shown<'_>,
+    catalog: &AiCatalog,
+    bytes: &[u8],
+    fetcher: &dyn Fetcher,
+) -> Report {
+    let mut options = Options::default();
+    if let Some(url) = &shown.url {
+        options = options.with_base_url(url.clone());
+    }
+    let hints = hints(catalog, shown.url.as_deref(), shown.content_type);
+    let (raw, raw_truncated) = excerpt(bytes);
+    let evidence = Evidence::new(fetcher, MAX_EVIDENCE_FETCHES);
+    let verification = verify(bytes, &options, &evidence).ok();
+    let mut entries: Vec<EntryView> = catalog
         .entries
         .iter()
         .map(|e| EntryView {
@@ -626,27 +812,17 @@ fn found_report(input: String, found: Discovery, trace: Vec<Hop>, fetcher: &dyn 
     }
     Report {
         found: true,
-        outcome: format!(
-            "Found via {} at {}: {} {}.",
-            found.method,
-            found.url,
-            entries.len(),
-            if entries.len() == 1 {
-                "entry"
-            } else {
-                "entries"
-            },
-        ),
-        method: Some(found.method.as_str()),
-        url: Some(found.url),
-        spec_version: Some(found.catalog.spec_version),
-        host: found.catalog.host.map(|h| h.display_name),
+        outcome: shown.outcome,
+        method: Some(shown.method),
+        url: shown.url,
+        spec_version: Some(catalog.spec_version.clone()),
+        host: catalog.host.as_ref().map(|h| h.display_name.clone()),
         entries,
         trust: verification.as_ref().map(trust_view),
         hints,
         raw: Some(raw),
         raw_truncated,
-        ..empty(input, trace)
+        ..empty(shown.input, shown.trace)
     }
 }
 
@@ -662,7 +838,7 @@ fn trust_view(v: &Verification) -> TrustView {
 }
 
 /// Legal but probably unintended things in the catalog.
-fn hints(catalog: &AiCatalog, url: &str, media_type: Option<&str>) -> Vec<String> {
+fn hints(catalog: &AiCatalog, url: Option<&str>, media_type: Option<&str>) -> Vec<String> {
     let mut hints = Vec::new();
     if catalog.host.is_none() {
         hints.push("No host, so the catalog stays at Minimal.".into());
@@ -677,7 +853,9 @@ fn hints(catalog: &AiCatalog, url: &str, media_type: Option<&str>) -> Vec<String
             names.join(", ")
         ));
     }
-    hints.extend(trust_hints(catalog, url, media_type));
+    if let Some(url) = url {
+        hints.extend(trust_hints(catalog, url, media_type));
+    }
     hints
 }
 
@@ -764,7 +942,7 @@ mod tests {
         );
         let hints = hints(
             &catalog,
-            "https://dir.example/.well-known/ai-catalog.json",
+            Some("https://dir.example/.well-known/ai-catalog.json"),
             Some("application/json; charset=utf-8"),
         );
 
@@ -785,7 +963,7 @@ mod tests {
         assert!(
             hints(
                 &catalog,
-                "https://example.com/.well-known/ai-catalog.json",
+                Some("https://example.com/.well-known/ai-catalog.json"),
                 Some("application/ai-catalog+json")
             )
             .is_empty()
@@ -803,6 +981,72 @@ mod tests {
             Some((recent.saturating_sub(REFRESH_AFTER), true)),
             recent
         ));
+    }
+
+    struct Refuse;
+
+    impl Fetcher for Refuse {
+        fn get(&self, url: &url::Url) -> Result<ai_catalog_discover::Response, String> {
+            Err(format!("fetched {url}"))
+        }
+    }
+
+    #[test]
+    fn a_directory_catalog_is_shown_without_fetching_the_publisher() {
+        let bytes = br#"{"specVersion":"1.0","host":{"displayName":"Example"},"entries":[]}"#;
+        let report = directory_report(
+            &Refuse,
+            "example.com",
+            Some("https://example.com/.well-known/ai-catalog.json"),
+            bytes,
+        );
+
+        assert!(report.found);
+        assert_eq!(report.method, Some("directory"));
+        assert_eq!(
+            report.url.as_deref(),
+            Some("https://example.com/.well-known/ai-catalog.json")
+        );
+        assert!(report.outcome.starts_with("Fetched from Directory"));
+        assert!(report.trace.is_empty());
+        assert_eq!(report.host.as_deref(), Some("Example"));
+        assert!(
+            directory_report(&Refuse, "example.com", None, b"[]")
+                .outcome
+                .contains("not an AI Catalog")
+        );
+    }
+
+    #[test]
+    fn only_a_plain_https_address_is_a_catalog_base() {
+        assert_eq!(
+            catalog_base(Some("https://example.com/a")),
+            Some("https://example.com/a".into())
+        );
+        assert!(catalog_base(Some("http://example.com/a")).is_none());
+        assert!(catalog_base(Some("https://user:secret@example.com/a")).is_none());
+        assert!(catalog_base(None).is_none());
+    }
+
+    #[test]
+    fn a_directory_fallback_requests_the_catalog_url() {
+        assert_eq!(
+            http_input(
+                Some("https://example.com/.well-known/ai-catalog.json"),
+                "example.com"
+            ),
+            "https://example.com/.well-known/ai-catalog.json"
+        );
+        assert_eq!(
+            http_input(Some("http://example.com/a"), "example.com"),
+            "example.com"
+        );
+        let report = note_fallback(Report {
+            outcome: "No AI Catalog found for example.com.".into(),
+            ..empty("example.com".into(), Vec::new())
+        });
+        assert!(report.outcome.starts_with("Directory is not available."));
+        assert!(report.hints[0].contains("requested from its URL"));
     }
 
     #[test]

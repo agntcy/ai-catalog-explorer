@@ -8,6 +8,7 @@ const METHODS = {
   "link-header": "Advertised by a Link header on the home page.",
   "html-link": "Advertised by a link element in the home page.",
   "well-known": "Served at the well-known URI.",
+  "directory": "Fetched from Directory.",
 };
 
 const TYPES = {
@@ -421,7 +422,9 @@ function parsedDocument(report) {
 
 function show(report) {
   $("title").textContent = report.host || report.input || "Discovery";
-  $("subtitle").textContent = report.found ? (METHODS[report.method] || "Found") + " " + report.url : "Nothing to show";
+  $("subtitle").textContent = report.found
+    ? [METHODS[report.method] || "Found", report.url].filter(Boolean).join(" ")
+    : "Nothing to show";
   showVerdict(report);
   showRaw(report);
   $("notice").hidden = !report.found;
