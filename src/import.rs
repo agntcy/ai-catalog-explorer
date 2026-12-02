@@ -3,42 +3,41 @@
 
 //! Imports a fetched AI Catalog document with the `dirctl` executable.
 //!
-//! `dirctl` is not linked into this binary. `DIRCTL_PATH` names it, and when
-//! that variable is unset the executable named `dirctl` is taken from `PATH`.
+//! `dirctl` is not linked into this binary. Seed catalogs are imported only
+//! when `DIRCTL_PATH` names the executable. An unset or blank variable leaves
+//! import off, and `PATH` is not searched for `dirctl`.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// The `dirctl` binary to run, from `DIRCTL_PATH` or from `PATH`.
-pub fn locate() -> Result<PathBuf, String> {
+/// The `dirctl` binary named by `DIRCTL_PATH`.
+///
+/// `Ok(None)` means import is off. `Err` means the variable is set but that
+/// executable cannot be run.
+pub fn locate() -> Result<Option<PathBuf>, String> {
     let configured = std::env::var("DIRCTL_PATH").ok();
     let path = std::env::var_os("PATH");
     locate_in(configured.as_deref(), path.as_deref())
 }
 
-fn locate_in(configured: Option<&str>, path: Option<&OsStr>) -> Result<PathBuf, String> {
-    let configured = configured.map(str::trim).filter(|value| !value.is_empty());
-    match configured {
-        Some(value) => {
-            let binary = PathBuf::from(value);
-            if binary.components().count() == 1 {
-                return search_path(path, value).ok_or_else(|| {
-                    format!("warning: dirctl was not found at {value}; seed catalogs will not be imported")
-                });
-            }
-            if is_runnable(&binary) {
-                Ok(binary)
-            } else {
-                Err(format!(
-                    "warning: dirctl was not found at {}; seed catalogs will not be imported",
-                    binary.display()
-                ))
-            }
-        }
-        None => search_path(path, "dirctl").ok_or_else(|| {
-            "warning: dirctl was not found on PATH; set DIRCTL_PATH to import seed catalogs".into()
-        }),
+fn locate_in(configured: Option<&str>, path: Option<&OsStr>) -> Result<Option<PathBuf>, String> {
+    let Some(value) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let binary = PathBuf::from(value);
+    if binary.components().count() == 1 {
+        return search_path(path, value).map(Some).ok_or_else(|| {
+            format!("warning: dirctl was not found at {value}; seed catalogs will not be imported")
+        });
+    }
+    if is_runnable(&binary) {
+        Ok(Some(binary))
+    } else {
+        Err(format!(
+            "warning: dirctl was not found at {}; seed catalogs will not be imported",
+            binary.display()
+        ))
     }
 }
 
@@ -243,18 +242,26 @@ mod tests {
     fn a_missing_dirctl_is_reported() {
         let missing = locate_in(Some("/no/such/dirctl"), None).unwrap_err();
         assert!(missing.contains("/no/such/dirctl"), "{missing}");
-        let bare = locate_in(None, Some(OsStr::new("/no/such/path"))).unwrap_err();
-        assert!(bare.contains("PATH"), "{bare}");
+        let unset = locate_in(None, Some(OsStr::new("/no/such/path"))).unwrap();
+        assert!(unset.is_none());
     }
 
     #[test]
-    fn dirctl_is_taken_from_path_or_from_dirctl_path() {
+    fn import_runs_only_when_dirctl_path_is_set() {
         let dir = scratch();
         let bin = script(&dir, "dirctl", "#!/bin/sh\nexit 0\n");
-        let found = locate_in(None, Some(dir.as_os_str())).unwrap();
-        assert_eq!(found, bin);
-        let explicit = locate_in(Some(bin.to_str().unwrap()), None).unwrap();
+        let unset = locate_in(None, Some(dir.as_os_str())).unwrap();
+        assert!(unset.is_none());
+        let blank = locate_in(Some("  "), Some(dir.as_os_str())).unwrap();
+        assert!(blank.is_none());
+        let explicit = locate_in(Some(bin.to_str().unwrap()), None)
+            .unwrap()
+            .unwrap();
         assert_eq!(explicit, bin);
+        let named = locate_in(Some("dirctl"), Some(dir.as_os_str()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(named, bin);
         let _ = std::fs::remove_dir_all(dir);
     }
 
