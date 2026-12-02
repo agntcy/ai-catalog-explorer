@@ -327,14 +327,17 @@ async fn submit_catalog(
 /// Checks the seed list and everything submitted, again once a record is a day old.
 ///
 /// A seed whose catalog was fetched is imported with `dirctl`, one catalog per
-/// run, when that executable is available. The file is removed after the
+/// run, when `DIRCTL_PATH` names that executable. The file is removed after the
 /// import. The CID from that import is stored on the index record. An import
 /// that returns no CID is logged and skipped.
 fn crawl(app: &App) {
-    let dirctl = import::locate();
-    if let Err(warning) = &dirctl {
-        eprintln!("{warning}");
-    }
+    let dirctl = match import::locate() {
+        Ok(bin) => bin,
+        Err(warning) => {
+            eprintln!("{warning}");
+            None
+        }
+    };
     loop {
         let mut inputs: Vec<String> = SEEDS
             .lines()
@@ -349,9 +352,10 @@ fn crawl(app: &App) {
         }
         for input in inputs {
             let seed = is_seed(&input);
-            // A seed with no CID has not been imported yet. Check it again even
-            // when its summary is still inside the refresh window.
-            let imported = !seed || app.index.cid(&input).is_some();
+            // A seed with no CID has not been imported yet, when import is on.
+            // Check it again even when its summary is still inside the refresh
+            // window. With import off, the usual refresh window applies.
+            let imported = dirctl.is_none() || !seed || app.index.cid(&input).is_some();
             if due_for_check(imported, app.index.checked(&input), index::now()) {
                 let (mut report, mut document) = run(&app.fetcher, &input);
                 if !report.found {
@@ -361,7 +365,7 @@ fn crawl(app: &App) {
                 let mut record = record_from(&report, &input);
                 if seed {
                     record.cid = app.index.cid(&input);
-                    if let (Ok(bin), Some(bytes)) = (&dirctl, document) {
+                    if let (Some(bin), Some(bytes)) = (&dirctl, document) {
                         match import::import_document(bin, app.index.catalog_file(&input), &bytes) {
                             Ok(cid) => record.cid = Some(cid),
                             Err(error) => eprintln!("warning: skipping import of {input}: {error}"),
