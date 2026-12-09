@@ -3,8 +3,8 @@
 
 //! Imports a fetched AI Catalog document with the `dirctl` executable.
 //!
-//! `dirctl` is not linked into this binary. Seed catalogs are imported only
-//! when `DIRCTL_PATH` names the executable. An unset or blank variable leaves
+//! `dirctl` is not linked into this binary. Catalogs are imported only when
+//! `DIRCTL_PATH` names the executable. An unset or blank variable leaves
 //! import off, and `PATH` is not searched for `dirctl`.
 
 use std::ffi::OsStr;
@@ -28,14 +28,14 @@ fn locate_in(configured: Option<&str>, path: Option<&OsStr>) -> Result<Option<Pa
     let binary = PathBuf::from(value);
     if binary.components().count() == 1 {
         return search_path(path, value).map(Some).ok_or_else(|| {
-            format!("warning: dirctl was not found at {value}; seed catalogs will not be imported")
+            format!("warning: dirctl was not found at {value}; catalogs will not be imported")
         });
     }
     if is_runnable(&binary) {
         Ok(Some(binary))
     } else {
         Err(format!(
-            "warning: dirctl was not found at {}; seed catalogs will not be imported",
+            "warning: dirctl was not found at {}; catalogs will not be imported",
             binary.display()
         ))
     }

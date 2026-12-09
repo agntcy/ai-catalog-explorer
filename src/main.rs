@@ -456,8 +456,8 @@ async fn submit_catalog(
 
 /// Checks the seed list and everything submitted, again once a record is a day old.
 ///
-/// A seed whose catalog was fetched is imported with `dirctl`, one catalog per
-/// run, when `DIRCTL_PATH` names that executable. The file is removed after the
+/// A catalog that was fetched is imported with `dirctl`, one catalog per run,
+/// when `DIRCTL_PATH` names that executable. The file is removed after the
 /// import. The CID from that import is stored on the index record. An import
 /// that returns no CID is logged and skipped.
 fn crawl(app: &App) {
@@ -481,11 +481,10 @@ fn crawl(app: &App) {
             }
         }
         for input in inputs {
-            let seed = is_seed(&input);
-            // A seed with no CID has not been imported yet, when import is on.
+            // A catalog with no CID has not been imported yet, when import is on.
             // Check it again even when its summary is still inside the refresh
             // window. With import off, the usual refresh window applies.
-            let imported = dirctl.is_none() || !seed || app.index.cid(&input).is_some();
+            let imported = dirctl.is_none() || app.index.cid(&input).is_some();
             if due_for_check(imported, app.index.checked(&input), index::now()) {
                 let (mut report, mut document) = run(&app.fetcher, &input);
                 if !report.found {
@@ -493,13 +492,13 @@ fn crawl(app: &App) {
                     (report, document) = run(&app.fetcher, &input);
                 }
                 let mut record = record_from(&report, &input);
-                if seed {
-                    record.cid = app.index.cid(&input);
-                    if let (Some(bin), Some(bytes)) = (&dirctl, document) {
-                        match import::import_document(bin, app.index.catalog_file(&input), &bytes) {
-                            Ok(cid) => record.cid = Some(cid),
-                            Err(error) => eprintln!("warning: skipping import of {input}: {error}"),
-                        }
+                // Keep a CID from an earlier import when this pass does not
+                // produce a new one.
+                record.cid = app.index.cid(&input);
+                if let (Some(bin), Some(bytes)) = (&dirctl, document) {
+                    match import::import_document(bin, app.index.catalog_file(&input), &bytes) {
+                        Ok(cid) => record.cid = Some(cid),
+                        Err(error) => eprintln!("warning: skipping import of {input}: {error}"),
                     }
                 }
                 app.index.upsert(record);
@@ -509,10 +508,10 @@ fn crawl(app: &App) {
     }
 }
 
-/// Whether this input should be fetched and, for a seed, imported.
+/// Whether this input should be fetched and imported.
 ///
-/// `imported` is true when the input is not a seed, or when its Directory CID
-/// is already stored. A recent check does not skip a seed that still has no CID.
+/// `imported` is true when import is off, or when its Directory CID is already
+/// stored. A recent check does not skip a catalog that still has no CID.
 fn due_for_check(imported: bool, checked: Option<(u64, bool)>, now: u64) -> bool {
     if !imported {
         return true;
@@ -522,14 +521,6 @@ fn due_for_check(imported: bool, checked: Option<(u64, bool)>, now: u64) -> bool
     };
     let limit = if found { REFRESH_AFTER } else { RETRY_AFTER };
     now.saturating_sub(at) >= limit
-}
-
-fn is_seed(input: &str) -> bool {
-    SEEDS
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .any(|line| line.eq_ignore_ascii_case(input.trim()))
 }
 
 /// The media type without parameters, so `text/markdown; profile=…` counts as `text/markdown`.
@@ -990,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seed_without_a_cid_is_checked_again() {
+    fn a_catalog_without_a_cid_is_checked_again() {
         let recent = index::now();
         assert!(due_for_check(false, Some((recent, true)), recent));
         assert!(!due_for_check(true, Some((recent, true)), recent));
