@@ -11,6 +11,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use serde::Deserialize;
+
 /// The `dirctl` binary named by `DIRCTL_PATH`.
 ///
 /// `Ok(None)` means import is off. `Err` means the variable is set but that
@@ -105,13 +107,27 @@ enricher:
   extractor: {}
 ";
 
+/// One JSONL row from `dirctl import --output jsonl`.
+///
+/// `cid` is present for an imported or skipped record. A failed record has
+/// `error` and no CID.
+#[derive(Deserialize)]
+struct ImportRow {
+    #[serde(default)]
+    cid: Option<String>,
+    #[serde(default, rename = "importStatus")]
+    status: String,
+    #[serde(default)]
+    error: String,
+}
+
 /// Runs `dirctl import` on one AI Catalog JSON file and returns its CID.
 ///
-/// One file is one catalog, so the run is one record. `--force` pushes it,
-/// and `--output-cids` writes that record's CID on its own line. No CID means
-/// the import failed.
+/// One file is one catalog, so the run is one record. `--output jsonl` writes
+/// that record on stdout. An imported record and a skipped record both carry
+/// the catalog's CID, so an existing record does not need `--force`. No CID
+/// means the import failed.
 fn run(bin: &Path, catalog: &Path) -> Result<String, String> {
-    let cids = catalog.with_extension("cids");
     let config = catalog.with_extension("import.yaml");
     std::fs::write(&config, EXTRACTOR_CONFIG)
         .map_err(|error| format!("cannot write {}: {error}", config.display()))?;
@@ -123,25 +139,28 @@ fn run(bin: &Path, catalog: &Path) -> Result<String, String> {
         .arg("ai-catalog")
         .arg("--file-path")
         .arg(catalog)
-        .arg("--output-cids")
-        .arg(&cids)
-        .arg("--force")
-        .output()
-        .map_err(|error| format!("cannot run {}: {error}", bin.display()))?;
-    let body = std::fs::read_to_string(&cids).unwrap_or_default();
+        .arg("--output")
+        .arg("jsonl")
+        .output();
     let _ = std::fs::remove_file(&config);
-    let _ = std::fs::remove_file(&cids);
+    let output = output.map_err(|error| format!("cannot run {}: {error}", bin.display()))?;
     // A CID is a completed import. Exit status alone is not: a failed catalog
     // can still exit 0, with the reason on the console.
+    let body = String::from_utf8_lossy(&output.stdout);
     cid_from_output(&body).map_err(|reason| describe_failure(&reason, &output))
 }
 
-/// The CID from one `--output-cids` file.
+/// The CID from one `--output jsonl` stream.
 ///
-/// `dirctl` writes one CID per line. Success is exactly one line that is a
-/// single token. An empty file, a line that is not a CID, or more than one
-/// line is a failed import.
+/// `dirctl` writes one JSON object per record. Success is exactly one row
+/// whose status is `imported` or `skipped` and whose `cid` is one token. An
+/// empty stream, a failed row, or more than one row is a failed import.
 fn cid_from_output(body: &str) -> Result<String, String> {
+    // One catalog is one short row. A larger stream is not that result.
+    const MAX_RESULT_BYTES: usize = 64 * 1024;
+    if body.len() > MAX_RESULT_BYTES {
+        return Err("dirctl import wrote no CID".into());
+    }
     let lines: Vec<&str> = body
         .lines()
         .map(str::trim)
@@ -157,11 +176,22 @@ fn cid_from_output(body: &str) -> Result<String, String> {
             )
         });
     }
-    let cid = lines[0];
-    if is_cid(cid) {
+    let row: ImportRow = match serde_json::from_str(lines[0]) {
+        Ok(row) => row,
+        Err(_) => return Err("dirctl import wrote no CID".into()),
+    };
+    if matches!(row.status.as_str(), "imported" | "skipped")
+        && let Some(cid) = row.cid.as_deref()
+        && is_cid(cid)
+    {
         return Ok(cid.to_string());
     }
-    Err("dirctl import wrote no CID".into())
+    let detail = brief(row.error.as_bytes());
+    if detail.is_empty() {
+        Err("dirctl import wrote no CID".into())
+    } else {
+        Err(format!("dirctl import failed: {detail}"))
+    }
 }
 
 /// A Directory CID is one short ASCII token. Anything else is not stored.
@@ -272,13 +302,13 @@ mod tests {
             &dir,
             "dirctl",
             "#!/bin/sh\n\
-             out=\n\
              prev=\n\
              force=\n\
              seen=\n\
+             jsonl=\n\
              for arg in \"$@\"; do\n\
                case \"$prev\" in\n\
-                 --output-cids) out=$arg ;;\n\
+                 --output) test \"$arg\" = jsonl && jsonl=yes ;;\n\
                  --config) cfg=$arg ;;\n\
                esac\n\
                case \"$arg\" in\n\
@@ -288,10 +318,10 @@ mod tests {
                prev=$arg\n\
              done\n\
              test \"$seen\" = yes || exit 2\n\
-             test \"$force\" = yes || exit 2\n\
-             test -n \"$out\" || exit 2\n\
+             test -z \"$force\" || exit 2\n\
+             test \"$jsonl\" = yes || exit 2\n\
              grep -q extractor \"$cfg\" || exit 2\n\
-             printf '%s\\n' 'bafyimported' > \"$out\"\n",
+             printf '%s\\n' '{\"index\":0,\"cid\":\"bafyimported\",\"importStatus\":\"imported\"}'\n",
         );
         let file = dir.join("catalogs").join("example.com.json");
 
@@ -299,7 +329,6 @@ mod tests {
 
         assert_eq!(cid, "bafyimported");
         assert!(!file.exists());
-        assert!(!file.with_extension("cids").exists());
         assert!(!file.with_extension("import.yaml").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -347,15 +376,7 @@ mod tests {
             &dir,
             "dirctl",
             "#!/bin/sh\n\
-             out=\n\
-             prev=\n\
-             for arg in \"$@\"; do\n\
-               case \"$prev\" in\n\
-                 --output-cids) out=$arg ;;\n\
-               esac\n\
-               prev=$arg\n\
-             done\n\
-             printf '%s\\n' 'bafyimported' > \"$out\"\n\
+             printf '%s\\n' '{\"index\":0,\"cid\":\"bafyimported\",\"importStatus\":\"imported\"}'\n\
              exit 1\n",
         );
         let file = dir.join("catalogs").join("example.com.json");
@@ -368,20 +389,50 @@ mod tests {
     }
 
     #[test]
-    fn one_cid_line_supplies_the_cid() {
-        let cid = cid_from_output("bafyimported\n").unwrap();
+    fn one_jsonl_row_supplies_the_cid() {
+        let cid = cid_from_output(
+            "{\"index\":0,\"cid\":\"bafyimported\",\"importStatus\":\"imported\"}\n",
+        )
+        .unwrap();
         assert_eq!(cid, "bafyimported");
 
-        let padded = cid_from_output("  bafyimported  \n").unwrap();
-        assert_eq!(padded, "bafyimported");
+        let skipped = cid_from_output(
+            "  {\"index\":0,\"cid\":\"bafyskipped\",\"importStatus\":\"skipped\"}  \n",
+        )
+        .unwrap();
+        assert_eq!(skipped, "bafyskipped");
 
         let missing = cid_from_output("").unwrap_err();
         assert!(missing.contains("no CID"), "{missing}");
 
-        let many = cid_from_output("bafyone\nbafytwo\n").unwrap_err();
+        let many = cid_from_output(
+            "{\"index\":0,\"cid\":\"bafyone\",\"importStatus\":\"imported\"}\n\
+             {\"index\":1,\"cid\":\"bafytwo\",\"importStatus\":\"imported\"}\n",
+        )
+        .unwrap_err();
         assert!(many.contains("2 records"), "{many}");
 
-        let junk = cid_from_output("not a cid\n").unwrap_err();
+        let junk = cid_from_output("bafyimported\n").unwrap_err();
         assert!(junk.contains("no CID"), "{junk}");
+
+        let failed = cid_from_output(
+            "{\"index\":0,\"importStatus\":\"failed\",\"error\":\"missing host\"}\n",
+        )
+        .unwrap_err();
+        assert!(failed.contains("missing host"), "{failed}");
+
+        let preview =
+            cid_from_output("{\"index\":0,\"cid\":\"bafypreview\",\"importStatus\":\"preview\"}\n")
+                .unwrap_err();
+        assert!(preview.contains("no CID"), "{preview}");
+
+        let skipped_without_cid = cid_from_output(
+            "{\"index\":0,\"importStatus\":\"skipped\",\"error\":\"could not calculate the CID\"}\n",
+        )
+        .unwrap_err();
+        assert!(
+            skipped_without_cid.contains("could not calculate the CID"),
+            "{skipped_without_cid}"
+        );
     }
 }
