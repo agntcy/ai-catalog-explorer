@@ -251,6 +251,84 @@ function renderInspection(panel, inspection, inlineText, a2aAddress) {
   }
 }
 
+// Same sentences and marks as Directory's scan badge. The mark is a shield, a
+// shield with a notice, a warning triangle, or an info circle. No report at
+// all says "not available" beside an empty circle.
+const SCAN_MARKS = {
+  safe: "M10 1.944A11.954 11.954 0 012.166 5C2.056 5.649 2 6.319 2 7c0 5.225 3.34 9.67 8 11.317C14.66 16.67 18 12.225 18 7c0-.682-.057-1.35-.166-2.001A11.954 11.954 0 0110 1.944z",
+  caution: "M10 1.944A11.954 11.954 0 012.166 5C2.056 5.649 2 6.319 2 7c0 5.225 3.34 9.67 8 11.317C14.66 16.67 18 12.225 18 7c0-.682-.057-1.35-.166-2.001A11.954 11.954 0 0110 1.944zM11 14a1 1 0 11-2 0 1 1 0 012 0zm0-7a1 1 0 10-2 0v3a1 1 0 102 0V7z",
+  unsafe: "M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z",
+  failed: "M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-3a1 1 0 00-.867.5 1 1 0 11-1.731-1A3 3 0 0113 8a3.001 3.001 0 01-2 2.83V11a1 1 0 11-2 0v-1a1 1 0 011-1 1 1 0 100-2zm0 8a1 1 0 100-2 1 1 0 000 2z",
+};
+
+function showScan(li, scan) {
+  const row = add(li, "div", undefined, "field");
+  add(row, "span", "Security scan", "label");
+  const cell = add(row, "span", undefined, "scan-value " + scanTone(scan));
+  scanIcon(cell, scanMark(scan));
+  add(cell, "span", scanValue(scan));
+}
+
+function scanTone(scan) {
+  if (!scan || scan.status === "failed" || (scan.status !== "completed" && scan.status !== "partial")) return "sev-muted";
+  const severity = typeof scan.severity === "string" ? scan.severity.toLowerCase() : "";
+  if (severity === "low") return "sev-low";
+  if (severity === "medium") return "sev-medium";
+  if (severity === "high") return "sev-high";
+  if (severity === "critical") return "sev-critical";
+  return "sev-none";
+}
+
+function scanMark(scan) {
+  if (!scan || (scan.status !== "completed" && scan.status !== "partial" && scan.status !== "failed")) return "unavailable";
+  if (scan.status === "failed") return "failed";
+  if (!scan.safe) return "unsafe";
+  const severity = typeof scan.severity === "string" ? scan.severity.toLowerCase() : "";
+  return ["none", "", "info"].includes(severity) ? "safe" : "caution";
+}
+
+function scanIcon(parent, mark) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "scan-icon");
+  if (mark === "unavailable") {
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.5");
+    const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    circle.setAttribute("cx", "10");
+    circle.setAttribute("cy", "10");
+    circle.setAttribute("r", "7");
+    svg.appendChild(circle);
+  } else {
+    svg.setAttribute("fill", "currentColor");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", SCAN_MARKS[mark]);
+    path.setAttribute("fill-rule", "evenodd");
+    path.setAttribute("clip-rule", "evenodd");
+    svg.appendChild(path);
+  }
+  parent.appendChild(svg);
+}
+
+function scanValue(scan) {
+  if (!scan || typeof scan.safe !== "boolean") return "not available";
+  if (scan.status === "failed") return "Scan Failed — The scan could not run, so there is no verdict";
+  if (scan.status !== "completed" && scan.status !== "partial") return "not available";
+  const severity = typeof scan.severity === "string" ? scan.severity : "";
+  const hasFindings = !["none", "", "info"].includes(severity.toLowerCase());
+  const rank = severity.charAt(0).toUpperCase() + severity.slice(1).toLowerCase();
+  const verdict = scan.safe
+    ? hasFindings
+      ? "Security Scanned — Found at least one " + rank + " severity issue"
+      : "Security Scanned — No issues found"
+    : hasFindings
+      ? "Not Safe — Found at least one " + rank + " severity issue"
+      : "Not Safe";
+  return scan.status === "partial" ? verdict + " (some scans did not complete)" : verdict;
+}
+
 function showEntry(li, entry, base, inlineText) {
   add(li, "div", entry.display_name || entry.identifier, "name");
   field(li, "Identifier", entry.identifier, "url");
@@ -263,6 +341,7 @@ function showEntry(li, entry, base, inlineText) {
         ? ["Content at", entry.url]
         : ["Content", "no address given"];
   field(li, where[0], where[1], entry.url ? "url" : undefined);
+  showScan(li, entry.scan);
   const pills = add(li, "div", undefined, "pills");
   if (!entry.manifests.length) pill(pills, "No trust information", "none");
   if (entry.publisher_endorsed) pill(pills, "Publisher endorsed", "ok");
