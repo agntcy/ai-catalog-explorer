@@ -52,8 +52,9 @@ struct App {
     index: Index,
     /// Set when `DIRECTORY_CLIENT_SERVER_ADDRESS` names a server.
     directory_configured: bool,
-    /// `None` when Directory is off, or the client could not be created.
-    directory: Option<agntcy_dir::Client>,
+    /// The Directory client, once one could be created. Always empty when
+    /// Directory is off.
+    directory: Arc<directory::Connection>,
 }
 
 #[derive(Deserialize)]
@@ -168,7 +169,13 @@ fn main() {
     tokio::runtime::Runtime::new()
         .expect("cannot start the runtime")
         .block_on(async move {
-            let (directory_configured, directory) = directory::client_from_env().await;
+            let directory_configured = directory::configured();
+            let directory = Arc::new(directory::Connection::default());
+            if directory_configured {
+                // Pages are served at once. Until the client exists, a lookup
+                // requests the catalog from its URL.
+                tokio::spawn(Arc::clone(&directory).maintain());
+            }
             let app = Arc::new(App {
                 fetcher,
                 slots: Semaphore::new(MAX_CONCURRENT),
@@ -332,11 +339,11 @@ async fn from_directory(app: Arc<App>, input: String, stored: index::StoredCatal
     // Scan reports ride on the same record as the catalog. They are read with
     // the document so a slow Directory does not add a second wait. A failed
     // read is an empty list, and the page then shows no scan.
-    let (pulled, scans) = match &app.directory {
+    let (pulled, scans) = match app.directory.current() {
         Some(client) => {
             tokio::join!(
-                directory::pull_catalog(client, &stored.cid),
-                directory::pull_entry_scans(client, &stored.cid),
+                directory::pull_catalog(&client, &stored.cid),
+                directory::pull_entry_scans(&client, &stored.cid),
             )
         }
         None => (Err(directory::PullFailure::Unavailable), Vec::new()),

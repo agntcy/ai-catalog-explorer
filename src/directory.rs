@@ -14,6 +14,7 @@
 //! When Directory is off, or the reports cannot be read, nothing is added.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use agntcy_dir::Client;
@@ -35,30 +36,101 @@ const MAX_VERSION: usize = 128;
 /// A finding count past this is shown as this. The figure is a display cap.
 const MAX_FINDINGS: u32 = 100_000;
 
-/// Whether `DIRECTORY_CLIENT_SERVER_ADDRESS` names a server, and the client for it.
+/// How often a working client is replaced with a new one.
+///
+/// In x509 mode the SDK reads the X.509-SVID once, when the client is created,
+/// and keeps it. SPIRE renews SVIDs at half their lifetime (4 hours by default,
+/// so an SVID can have 2 hours left when it is read). A new client every
+/// 30 minutes always holds an SVID with time left.
+const RENEW_AFTER: Duration = Duration::from_secs(30 * 60);
+/// Waits between attempts while no client can be created, doubling up to the last.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Whether `DIRECTORY_CLIENT_SERVER_ADDRESS` names a server.
 ///
 /// The SDK otherwise connects to `127.0.0.1:8888`. An unset or blank variable
-/// leaves Directory off: the flag is false and there is no client. A set address
-/// that cannot be used is logged, and the flag stays true so a later lookup can
-/// say Directory did not answer.
-pub async fn client_from_env() -> (bool, Option<Client>) {
-    if !server_address_is_set(
+/// leaves Directory off.
+pub fn configured() -> bool {
+    server_address_is_set(
         std::env::var("DIRECTORY_CLIENT_SERVER_ADDRESS")
             .ok()
             .as_deref(),
-    ) {
-        return (false, None);
+    )
+}
+
+/// The Directory client in use, filled and renewed by [`Connection::maintain`].
+///
+/// It is empty until a client could be created. A pod's SPIFFE identity is
+/// registered after the pod starts, so the first attempts in a new pod can
+/// fail with "no identity issued"; lookups made meanwhile request the catalog
+/// from its URL.
+#[derive(Default)]
+pub struct Connection {
+    client: RwLock<Option<Arc<Client>>>,
+}
+
+impl Connection {
+    /// The current client, if one has been created.
+    pub fn current(&self) -> Option<Arc<Client>> {
+        self.client.read().map(|c| c.clone()).unwrap_or(None)
     }
-    match Client::from_env().await {
-        Ok(client) => (true, Some(client)),
-        Err(error) => {
-            eprintln!(
-                "warning: Directory client is not available: {}",
-                one_line(&error.to_string())
-            );
-            (true, None)
+
+    fn set(&self, client: Client) {
+        if let Ok(mut slot) = self.client.write() {
+            *slot = Some(Arc::new(client));
         }
     }
+
+    /// Creates the client, retrying until it can, and replaces it every
+    /// [`RENEW_AFTER`]. Runs for the life of the process.
+    ///
+    /// A failed renewal keeps the previous client, which may still work, and
+    /// retries. A configuration error is not retried: it will not change.
+    pub async fn maintain(self: Arc<Self>) {
+        let mut wait = RETRY_FIRST;
+        let mut failures: u32 = 0;
+        loop {
+            match Client::from_env().await {
+                Ok(client) => {
+                    let renewed = self.current().is_some();
+                    self.set(client);
+                    if renewed {
+                        println!("Directory client renewed");
+                    } else {
+                        println!("Directory client ready");
+                    }
+                    failures = 0;
+                    wait = RETRY_FIRST;
+                    tokio::time::sleep(RENEW_AFTER).await;
+                }
+                Err(agntcy_dir::Error::Config(detail)) => {
+                    eprintln!(
+                        "warning: Directory client is not configured correctly, so Directory is not used: {}",
+                        one_line(&detail)
+                    );
+                    return;
+                }
+                Err(error) => {
+                    failures += 1;
+                    // The first failure, then one line a minute or so, not one per attempt.
+                    if failures == 1 || failures.is_multiple_of(4) {
+                        eprintln!(
+                            "warning: Directory client is not available yet (attempt {failures}, retrying): {}",
+                            one_line(&error.to_string())
+                        );
+                    }
+                    tokio::time::sleep(wait).await;
+                    wait = next_wait(wait);
+                }
+            }
+        }
+    }
+}
+
+/// The wait after `wait`: doubled, at most [`RETRY_MAX`].
+fn next_wait(wait: Duration) -> Duration {
+    (wait * 2).min(RETRY_MAX)
 }
 
 /// `DIRECTORY_CLIENT_SERVER_ADDRESS` opts in. Blank is the same as unset.
@@ -643,6 +715,22 @@ impl Rollup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_back_off_to_a_ceiling() {
+        let mut wait = RETRY_FIRST;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push(wait.as_secs());
+            wait = next_wait(wait);
+        }
+        assert_eq!(seen, [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    #[test]
+    fn a_new_connection_has_no_client() {
+        assert!(Connection::default().current().is_none());
+    }
     use serde_json::json;
 
     fn record(data: serde_json::Value) -> Record {
